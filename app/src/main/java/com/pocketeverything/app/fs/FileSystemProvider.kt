@@ -55,6 +55,24 @@ object StorageRootsHelper {
         val list = LinkedHashSet<String>()
         for (root in getNormalStorageRoots(context)) {
             list.add(root)
+            val prioritySubDirs = listOf(
+                "$root/Download",
+                "$root/Download/WeiXin",
+                "$root/Download/QuarkDownloads",
+                "$root/Download/Browser",
+                "$root/Documents",
+                "$root/DCIM",
+                "$root/DCIM/Camera",
+                "$root/DCIM/Screenshots",
+                "$root/Pictures",
+                "$root/Pictures/Screenshots",
+                "$root/Pictures/WeiXin",
+                "$root/Movies",
+                "$root/Music"
+            )
+            for (p in prioritySubDirs) {
+                if (File(p).isDirectory) list.add(p)
+            }
             val topDirs = listOf(
                 "$root/Download",
                 "$root/Documents",
@@ -64,11 +82,11 @@ object StorageRootsHelper {
                 "$root/Music"
             )
             for (top in topDirs) {
-                list.add(top)
                 val f = File(top)
                 if (f.isDirectory && f.canRead()) {
                     f.listFiles()?.asSequence()
                         ?.filter { it.isDirectory && !it.name.startsWith('.') && it.canRead() }
+                        ?.sortedByDescending { it.lastModified() }
                         ?.take(12)
                         ?.forEach { sub ->
                             if (list.size < 64) {

@@ -43,12 +43,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -88,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocketeverything.app.data.ThemeMode
 import com.pocketeverything.app.indexer.IndexProgressState
+import com.pocketeverything.app.indexer.RealtimeMonitorService
 import com.pocketeverything.app.indexer.Tier1Phase
 import com.pocketeverything.app.picker.MimeFilterHelper
 import com.pocketeverything.app.search.QuickScope
@@ -107,10 +113,18 @@ import kotlinx.coroutines.withContext
 
 class FilePickerActivity : ComponentActivity() {
 
+    override fun onStart() {
+        super.onStart()
+        val app = application as PocketEverythingApp
+        if (app.container.settingsRepository.settings.value.realtimeMonitorEnabled) {
+            runCatching { RealtimeMonitorService.start(this) }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val app = application as PocketEverythingApp
-        app.container.indexManager.triggerForegroundSync()
+        app.container.indexManager.triggerForegroundSync(minIntervalMs = 0L)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -163,18 +177,32 @@ class FilePickerActivity : ComponentActivity() {
                             runCatching { container.database.getStats().totalEntries }.getOrDefault(0L)
                         }
                     },
-                    loadItems = { query, currentDir, enforceMime ->
+                    loadItems = { query, currentDir, enforceMime, sortOrder ->
                         withContext(Dispatchers.IO) {
                             val db = container.database
                             val rawItems = if (currentDir != null) {
-                                db.listChildren(currentDir, limit = 500)
+                                val children = db.listChildren(currentDir, limit = 500)
+                                val comparator = when (sortOrder) {
+                                    SortOrder.MODIFIED_DESC, SortOrder.RELEVANCE ->
+                                        compareByDescending<SearchResultItem> { it.isDir }
+                                            .thenByDescending { it.mtime }
+                                            .thenBy { it.name.lowercase() }
+                                    SortOrder.SIZE_DESC ->
+                                        compareByDescending<SearchResultItem> { it.isDir }
+                                            .thenByDescending { it.size }
+                                            .thenBy { it.name.lowercase() }
+                                    SortOrder.NAME_ASC ->
+                                        compareByDescending<SearchResultItem> { it.isDir }
+                                            .thenBy { it.name.lowercase() }
+                                }
+                                children.sortedWith(comparator)
                             } else if (query.isBlank() && enforceMime && acceptedMimes.isNotEmpty()) {
                                 val matchingExts = MimeFilterHelper.matchingExtensions(acceptedMimes)
                                 if (matchingExts.isNotEmpty()) {
                                     db.search(
                                         rawQuery = "ext:${matchingExts.joinToString(";")}",
                                         quickScope = QuickScope.FILES,
-                                        sortOrder = SortOrder.MODIFIED_DESC,
+                                        sortOrder = sortOrder,
                                         limit = 150,
                                         showRecentOnEmpty = true
                                     ).items
@@ -182,7 +210,7 @@ class FilePickerActivity : ComponentActivity() {
                                     db.search(
                                         rawQuery = "",
                                         quickScope = QuickScope.FILES,
-                                        sortOrder = SortOrder.MODIFIED_DESC,
+                                        sortOrder = sortOrder,
                                         limit = 300,
                                         showRecentOnEmpty = true
                                     ).items
@@ -191,7 +219,7 @@ class FilePickerActivity : ComponentActivity() {
                                 db.search(
                                     rawQuery = query,
                                     quickScope = QuickScope.ALL,
-                                    sortOrder = if (query.isBlank()) SortOrder.MODIFIED_DESC else SortOrder.RELEVANCE,
+                                    sortOrder = sortOrder,
                                     limit = if (enforceMime && acceptedMimes.isNotEmpty()) 400 else 150,
                                     showRecentOnEmpty = true
                                 ).items
@@ -202,6 +230,12 @@ class FilePickerActivity : ComponentActivity() {
                                 rawItems
                             }
                         }
+                    },
+                    onQuickSync = {
+                        container.indexManager.startQuickHotDirsRefresh(
+                            silentIfUnavailable = false,
+                            hotStorageOnly = true
+                        )
                     },
                     onResolveFiles = { items ->
                         withContext(Dispatchers.IO) {
@@ -251,6 +285,13 @@ class FilePickerActivity : ComponentActivity() {
     }
 }
 
+private data class PickerNavKey(
+    val query: String,
+    val currentDir: String?,
+    val enforceMime: Boolean,
+    val sortOrder: SortOrder
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FilePickerContent(
@@ -260,7 +301,8 @@ private fun FilePickerContent(
     compactMode: Boolean,
     indexProgress: IndexProgressState,
     loadTotalEntries: suspend () -> Long,
-    loadItems: suspend (query: String, currentDir: String?, enforceMime: Boolean) -> List<SearchResultItem>,
+    loadItems: suspend (query: String, currentDir: String?, enforceMime: Boolean, sortOrder: SortOrder) -> List<SearchResultItem>,
+    onQuickSync: () -> Unit,
     onResolveFiles: suspend (List<SearchResultItem>) -> List<Pair<String, Uri>>,
     onDeliverSelection: (List<Pair<String, Uri>>) -> Unit,
     onCancel: () -> Unit,
@@ -269,11 +311,13 @@ private fun FilePickerContent(
     var query by remember { mutableStateOf("") }
     var dirStack by remember { mutableStateOf<List<String>>(emptyList()) }
     var enforceMimeFilter by remember(acceptedMimes) { mutableStateOf(acceptedMimes.isNotEmpty()) }
+    var sortOrder by remember { mutableStateOf(SortOrder.MODIFIED_DESC) }
+    var showSortMenu by remember { mutableStateOf(false) }
     var totalEntries by remember { mutableStateOf<Long?>(null) }
     var items by remember { mutableStateOf<List<SearchResultItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var isResolving by remember { mutableStateOf(false) }
-    var lastLoadedNavKey by remember { mutableStateOf<Triple<String, String?, Boolean>?>(null) }
+    var lastLoadedNavKey by remember { mutableStateOf<PickerNavKey?>(null) }
 
     val selectedMap = remember { mutableStateMapOf<String, SearchResultItem>() }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -292,12 +336,12 @@ private fun FilePickerContent(
         dirStack = dirStack.dropLast(1)
     }
 
-    LaunchedEffect(indexSyncGeneration, indexTotalEntries) {
+    LaunchedEffect(indexSyncGeneration, indexTotalEntries, isIndexSyncing) {
         totalEntries = loadTotalEntries()
     }
 
-    LaunchedEffect(query, currentDir, enforceMimeFilter, indexSyncGeneration, indexTotalEntries, indexIndexedDocs) {
-        val navKey = Triple(query, currentDir, enforceMimeFilter)
+    LaunchedEffect(query, currentDir, enforceMimeFilter, sortOrder, indexSyncGeneration, indexTotalEntries, indexIndexedDocs, isIndexSyncing) {
+        val navKey = PickerNavKey(query, currentDir, enforceMimeFilter, sortOrder)
         val navChanged = navKey != lastLoadedNavKey
         if (navChanged && currentDir == null && query.isNotBlank()) {
             delay(65)
@@ -306,7 +350,7 @@ private fun FilePickerContent(
             isLoading = true
         }
         runCatching {
-            loadItems(query, currentDir, enforceMimeFilter)
+            loadItems(query, currentDir, enforceMimeFilter, sortOrder)
         }.onSuccess { loaded ->
             items = loaded
             if (navChanged) {
@@ -376,6 +420,25 @@ private fun FilePickerContent(
                             }
                         }
                     }
+                },
+                actions = {
+                    IconButton(
+                        enabled = !isIndexSyncing && !isResolving,
+                        onClick = {
+                            haptics.tick()
+                            onQuickSync()
+                        }
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "刷新索引",
+                            tint = if (isIndexSyncing) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
                 }
             )
         },
@@ -436,33 +499,105 @@ private fun FilePickerContent(
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
 
-            if (acceptedMimes.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    PickerFilterPill(
-                        label = MimeFilterHelper.describeAcceptedMimes(acceptedMimes),
-                        selected = enforceMimeFilter,
-                        onClick = {
-                            haptics.tick()
-                            enforceMimeFilter = true
-                        }
-                    )
-                    PickerFilterPill(
-                        label = "全部格式",
-                        selected = !enforceMimeFilter,
-                        onClick = {
-                            haptics.tick()
-                            enforceMimeFilter = false
-                        }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (acceptedMimes.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PickerFilterPill(
+                            label = MimeFilterHelper.describeAcceptedMimes(acceptedMimes),
+                            selected = enforceMimeFilter,
+                            onClick = {
+                                haptics.tick()
+                                enforceMimeFilter = true
+                            }
+                        )
+                        PickerFilterPill(
+                            label = "全部格式",
+                            selected = !enforceMimeFilter,
+                            onClick = {
+                                haptics.tick()
+                                enforceMimeFilter = false
+                            }
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (isIndexSyncing) {
+                            indexProgress.statusMessage
+                        } else {
+                            "共 ${items.size} 项"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isIndexSyncing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                 }
-            } else {
-                Spacer(Modifier.height(6.dp))
+
+                Box {
+                    Surface(
+                        onClick = {
+                            haptics.tick()
+                            showSortMenu = true
+                        },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Sort,
+                                contentDescription = "排序方式",
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = sortOrder.label,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false }
+                    ) {
+                        SortOrder.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label) },
+                                trailingIcon = if (option == sortOrder) {
+                                    {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    haptics.tick()
+                                    sortOrder = option
+                                    showSortMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
 
             if (currentDir != null) {

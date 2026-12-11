@@ -564,6 +564,7 @@ class PinpointDocumentsProvider : DocumentsProvider() {
         val authority = "${appCtx.packageName}.documents"
         syncIndexForProviderQuery(
             indexManager = container.indexManager,
+            minIntervalMs = PROVIDER_SYNC_MIN_INTERVAL_MS,
             maxWaitMs = maxWaitMs,
             onDeferredChange = {
                 val cr = appCtx.contentResolver ?: return@syncIndexForProviderQuery
@@ -618,6 +619,7 @@ class PinpointDocumentsProvider : DocumentsProvider() {
     companion object {
         const val PROVIDER_SYNC_MAX_WAIT_MS = 1_200L
         const val PROVIDER_RECENTS_SYNC_MAX_WAIT_MS = 450L
+        const val PROVIDER_SYNC_MIN_INTERVAL_MS = 800L
 
         fun notifyRootsChanged(context: Context) {
             val appCtx = context.applicationContext ?: context

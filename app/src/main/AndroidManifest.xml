@@ -18,7 +18,7 @@
     <!-- Optional realtime file monitor foreground service -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Accurate installed vs uninstalled app attribution in WizTree storage analyzer -->
@@ -110,7 +110,11 @@
         <service
             android:name=".indexer.RealtimeMonitorService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local offline file change monitor for real-time search index synchronization" />
+        </service>
 
         <receiver
             android:name=".indexer.BootReceiver"
